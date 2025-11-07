@@ -1,0 +1,1026 @@
+================================================================================
+PROGRAM: pad-cuda
+SOURCE FILES: 8
+================================================================================
+
+
+////////////////////////////////////////////////////////////////////////////////
+// FILE 1/8: host_task.cpp
+// RELATIVE PATH: pad-cuda/host_task.cpp
+////////////////////////////////////////////////////////////////////////////////
+
+/*
+ * Copyright (c) 2016 University of Cordoba and University of Illinois
+ * All rights reserved.
+ *
+ * Developed by:    IMPACT Research Group
+ *                  University of Cordoba and University of Illinois
+ *                  http://impact.crhc.illinois.edu/
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * with the Software without restriction, including without limitation the 
+ * rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+ * sell copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ *      > Redistributions of source code must retain the above copyright notice,
+ *        this list of conditions and the following disclaimers.
+ *      > Redistributions in binary form must reproduce the above copyright
+ *        notice, this list of conditions and the following disclaimers in the
+ *        documentation and/or other materials provided with the distribution.
+ *      > Neither the names of IMPACT Research Group, University of Cordoba, 
+ *        University of Illinois nor the names of its contributors may be used 
+ *        to endorse or promote products derived from this Software without 
+ *        specific prior written permission.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE 
+ * CONTRIBUTORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS WITH
+ * THE SOFTWARE.
+ *
+ */
+
+#include <math.h>
+#include <thread>
+#include <vector>
+#include <algorithm>
+#include "kernel.h"
+#include "support/partitioner.h"
+
+// CPU threads--------------------------------------------------------------------------------------
+void run_cpu_threads(T *matrix_out, T *matrix, std::atomic_int *flags, int n, int m, int pad,
+                    int n_threads, int ldim, int n_tasks, float alpha
+#ifdef DYNAMIC_PARTITION
+    , std::atomic_int *worklist
+#endif
+    ) {
+
+    const int                REGS_CPU = REGS * ldim;
+    std::vector<std::thread> cpu_threads;
+    for(int i = 0; i < n_threads; i++) {
+    
+        cpu_threads.push_back(std::thread([=]() {
+
+#ifdef DYNAMIC_PARTITION
+            Partitioner p = partitioner_create(n_tasks, alpha, i, n_threads, worklist);
+#else
+            Partitioner p = partitioner_create(n_tasks, alpha, i, n_threads);
+#endif
+
+            const int matrix_size       = m * (n + pad);
+            const int matrix_size_align = (matrix_size + ldim * REGS - 1) / (ldim * REGS) * (ldim * REGS);
+
+            for(int my_s = cpu_first(&p); cpu_more(&p); my_s = cpu_next(&p)) {
+
+                // Declare on-chip memory
+                T   reg[REGS_CPU];
+                int pos      = matrix_size_align - 1 - (my_s * REGS_CPU);
+                int my_s_row = pos / (n + pad);
+                int my_x     = pos % (n + pad);
+                int pos2     = my_s_row * n + my_x;
+// Load in on-chip memory
+#pragma unroll
+                for(int j = 0; j < REGS_CPU; j++) {
+                    if(pos2 >= 0 && my_x < n && pos2 < matrix_size)
+                        reg[j] = matrix[pos2];
+                    else
+                        reg[j] = 0;
+                    pos--;
+                    my_s_row = pos / (n + pad);
+                    my_x     = pos % (n + pad);
+                    pos2     = my_s_row * n + my_x;
+                }
+
+                // Set global synch
+                while((&flags[my_s])->load() == 0) {
+                }
+                (&flags[my_s + 1])->fetch_add(1);
+
+                // Store to global memory
+                pos = matrix_size_align - 1 - (my_s * REGS_CPU);
+#pragma unroll
+                for(int j = 0; j < REGS_CPU; j++) {
+                    if(pos >= 0 && pos < matrix_size)
+                        matrix_out[pos] = reg[j];
+                    pos--;
+                }
+            }
+        }));
+    }
+    std::for_each(cpu_threads.begin(), cpu_threads.end(), [](std::thread &t) { t.join(); });
+}
+
+
+
+////////////////////////////////////////////////////////////////////////////////
+// FILE 2/8: kernel.cu
+// RELATIVE PATH: pad-cuda/kernel.cu
+////////////////////////////////////////////////////////////////////////////////
+
+/*
+ * Copyright (c) 2016 University of Cordoba and University of Illinois
+ * All rights reserved.
+ *
+ * Developed by:    IMPACT Research Group
+ *                  University of Cordoba and University of Illinois
+ *                  http://impact.crhc.illinois.edu/
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * with the Software without restriction, including without limitation the 
+ * rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+ * sell copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ *      > Redistributions of source code must retain the above copyright notice,
+ *        this list of conditions and the following disclaimers.
+ *      > Redistributions in binary form must reproduce the above copyright
+ *        notice, this list of conditions and the following disclaimers in the
+ *        documentation and/or other materials provided with the distribution.
+ *      > Neither the names of IMPACT Research Group, University of Cordoba, 
+ *        University of Illinois nor the names of its contributors may be used 
+ *        to endorse or promote products derived from this Software without 
+ *        specific prior written permission.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE 
+ * CONTRIBUTORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS WITH
+ * THE SOFTWARE.
+ *
+ */
+
+#define _GPU_COMPILER_
+
+#include <cuda.h>
+#include "support/common.h"
+#include "support/partitioner.h"
+
+__global__
+void Padding_kernel(int n, int m, int pad, int n_tasks, float alpha,
+                    T *__restrict__ matrix_out,
+                    const T *matrix,
+                    int *__restrict__ flags
+#ifdef DYNAMIC_PARTITION
+                    , int *__restrict__ worklist
+#endif
+    ) {
+
+#ifdef DYNAMIC_PARTITION
+    extern __shared__ int l_mem[];
+    int* l_tmp = l_mem;
+#endif
+
+#ifdef DYNAMIC_PARTITION
+    Partitioner p = partitioner_create(n_tasks, alpha, worklist, l_tmp);
+#else
+    Partitioner p = partitioner_create(n_tasks, alpha);
+#endif
+
+    const int matrix_size = m * (n + pad);
+    const int matrix_size_align =
+        (matrix_size + blockDim.x * REGS - 1) / (blockDim.x * REGS) * (blockDim.x * REGS);
+
+    for(int my_s = gpu_first(&p); gpu_more(&p); my_s = gpu_next(&p)) {
+
+        // Declare on-chip memory
+        T   reg[REGS];
+        int pos      = matrix_size_align - 1 - (my_s * REGS * blockDim.x + threadIdx.x);
+        int my_s_row = pos / (n + pad);
+        int my_x     = pos % (n + pad);
+        int pos2     = my_s_row * n + my_x;
+// Load in on-chip memory
+#pragma unroll
+        for(int j = 0; j < REGS; j++) {
+            if(pos2 >= 0 && my_x < n && pos2 < matrix_size)
+                reg[j] = matrix[pos2];
+            else
+                reg[j] = 0;
+            pos -= blockDim.x;
+            my_s_row = pos / (n + pad);
+            my_x     = pos % (n + pad);
+            pos2     = my_s_row * n + my_x;
+        }
+
+        __syncthreads();
+
+        // Set global synch
+        if(threadIdx.x == 0) {
+#ifdef DYNAMIC_PARTITION
+            while(atomicAdd_system(&flags[my_s], 0) == 0) {
+            }
+            atomicAdd_system(&flags[my_s + 1], 1);
+#else
+            while(atomicAdd(&flags[my_s], 0) == 0) {
+            }
+            atomicAdd(&flags[my_s + 1], 1);
+#endif
+        }
+        __syncthreads();
+
+        pos = matrix_size_align - 1 - (my_s * REGS * blockDim.x + threadIdx.x);
+// Store to global memory
+#pragma unroll
+        for(int j = 0; j < REGS; j++) {
+            if(pos >= 0 && pos < matrix_size)
+                matrix_out[pos] = reg[j];
+            pos -= blockDim.x;
+        }
+    }
+}
+
+void call_Padding_kernel(int blocks, int threads, int n, int m, int pad, int n_tasks, float alpha, 
+    T *matrix_out, T *matrix, int *flags
+#ifdef DYNAMIC_PARTITION
+    , int l_mem_size, int *worklist
+#endif
+    ){
+    dim3 dimGrid(blocks);
+    dim3 dimBlock(threads);
+    Padding_kernel<<<dimGrid, dimBlock
+#ifdef DYNAMIC_PARTITION
+        , l_mem_size
+#endif
+        >>>(n, m, pad, n_tasks, alpha, matrix_out, matrix, flags
+#ifdef DYNAMIC_PARTITION
+        , worklist
+#endif
+        );
+}
+
+
+
+////////////////////////////////////////////////////////////////////////////////
+// FILE 3/8: kernel.h
+// RELATIVE PATH: pad-cuda/kernel.h
+////////////////////////////////////////////////////////////////////////////////
+
+/*
+ * Copyright (c) 2016 University of Cordoba and University of Illinois
+ * All rights reserved.
+ *
+ * Developed by:    IMPACT Research Group
+ *                  University of Cordoba and University of Illinois
+ *                  http://impact.crhc.illinois.edu/
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * with the Software without restriction, including without limitation the 
+ * rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+ * sell copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ *      > Redistributions of source code must retain the above copyright notice,
+ *        this list of conditions and the following disclaimers.
+ *      > Redistributions in binary form must reproduce the above copyright
+ *        notice, this list of conditions and the following disclaimers in the
+ *        documentation and/or other materials provided with the distribution.
+ *      > Neither the names of IMPACT Research Group, University of Cordoba, 
+ *        University of Illinois nor the names of its contributors may be used 
+ *        to endorse or promote products derived from this Software without 
+ *        specific prior written permission.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE 
+ * CONTRIBUTORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS WITH
+ * THE SOFTWARE.
+ *
+ */
+
+#include <atomic>
+#include "support/common.h"
+
+void run_cpu_threads(T *matrix_out, T *matrix, std::atomic_int *flags, int n, int m, int pad,
+                    int num_threads, int ldim, int n_tasks, float alpha
+#ifdef DYNAMIC_PARTITION
+                    , std::atomic_int *worklist
+#endif
+    );
+
+void call_Padding_kernel(int blocks, int threads, int n, int m, int pad, int n_tasks, float alpha, 
+    T *matrix_out, T *matrix, int *flags
+#ifdef DYNAMIC_PARTITION
+    , int l_mem_size, int *worklist
+#endif
+		);
+
+
+
+////////////////////////////////////////////////////////////////////////////////
+// FILE 4/8: main.cu
+// RELATIVE PATH: pad-cuda/main.cu
+////////////////////////////////////////////////////////////////////////////////
+
+/*
+ * Copyright (c) 2016 University of Cordoba and University of Illinois
+ * All rights reserved.
+ *
+ * Developed by:    IMPACT Research Group
+ *                  University of Cordoba and University of Illinois
+ *                  http://impact.crhc.illinois.edu/
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * with the Software without restriction, including without limitation the 
+ * rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+ * sell copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ *      > Redistributions of source code must retain the above copyright notice,
+ *        this list of conditions and the following disclaimers.
+ *      > Redistributions in binary form must reproduce the above copyright
+ *        notice, this list of conditions and the following disclaimers in the
+ *        documentation and/or other materials provided with the distribution.
+ *      > Neither the names of IMPACT Research Group, University of Cordoba, 
+ *        University of Illinois nor the names of its contributors may be used 
+ *        to endorse or promote products derived from this Software without 
+ *        specific prior written permission.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE 
+ * CONTRIBUTORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS WITH
+ * THE SOFTWARE.
+ *
+ */
+
+#include <string.h>
+#include <unistd.h>
+#include <thread>
+#include <assert.h>
+#include <chrono>
+#include <cuda.h>
+
+#include "support/setup.h"
+#include "kernel.h"
+#include "support/common.h"
+#include "support/verify.h"
+
+
+// Params ---------------------------------------------------------------------
+struct Params {
+
+    int   n_gpu_threads;
+    int   n_gpu_blocks;
+    int   n_threads;
+    int   n_warmup;
+    int   n_reps;
+    float alpha;
+    int   m;
+    int   n;
+    int   pad;
+
+    Params(int argc, char **argv) {
+        n_gpu_threads = 256;
+        n_gpu_blocks  = 8;
+        n_threads     = 4;
+        n_warmup      = 5;
+        n_reps        = 1000;
+        alpha         = 0.1;
+        m             = 1000;
+        n             = 999;
+        pad           = 1;
+        int opt;
+        while((opt = getopt(argc, argv, "hi:g:t:w:r:a:m:n:e:")) >= 0) {
+            switch(opt) {
+            case 'h':
+                usage();
+                exit(0);
+                break;
+            case 'i': n_gpu_threads = atoi(optarg); break;
+            case 'g': n_gpu_blocks  = atoi(optarg); break;
+            case 't': n_threads     = atoi(optarg); break;
+            case 'w': n_warmup      = atoi(optarg); break;
+            case 'r': n_reps        = atoi(optarg); break;
+            case 'a': alpha         = atof(optarg); break;
+            case 'm': m             = atoi(optarg); break;
+            case 'n': n             = atoi(optarg); break;
+            case 'e': pad           = atoi(optarg); break;
+            default:
+                fprintf(stderr, "\nUnrecognized option!\n");
+                usage();
+                exit(0);
+            }
+        }
+        if(alpha == 0.0) {
+            assert(n_gpu_threads > 0 && "Invalid # of device threads!");
+            assert(n_gpu_blocks > 0 && "Invalid # of device blocks!");
+        } else if(alpha == 1.0) {
+            assert(n_threads > 0 && "Invalid # of host threads!");
+        } else if(alpha > 0.0 && alpha < 1.0) {
+            assert(n_gpu_threads > 0 && "Invalid # of device threads!");
+            assert(n_gpu_blocks > 0 && "Invalid # of device blocks!");
+            assert(n_threads > 0 && "Invalid # of host threads!");
+        } else {
+#ifdef DYNAMIC_PARTITION
+            assert((n_gpu_threads > 0 && n_gpu_blocks > 0 || n_threads > 0) && "Invalid # of host + device workers!");
+#else
+            assert(0 && "Illegal value for -a");
+#endif
+        }
+    }
+
+    void usage() {
+        fprintf(stderr,
+                "\nUsage:  ./pad [options]"
+                "\n"
+                "\nGeneral options:"
+                "\n    -h        help"
+                "\n    -i <I>    # of device threads per block (default=256)"
+                "\n    -g <G>    # of device blocks (default=8)"
+                "\n    -t <T>    # of host threads (default=4)"
+                "\n    -w <W>    # of untimed warmup iterations (default=5)"
+                "\n    -r <R>    # of timed repetition iterations (default=50)"
+                "\n"
+                "\nData-partitioning-specific options:"
+                "\n    -a <A>    fraction of input elements to process on host (default=0.1)"
+#ifdef DYNAMIC_PARTITION
+                "\n              NOTE: Dynamic partitioning used when <A> is not between 0.0 and 1.0"
+#else
+                "\n              NOTE: <A> must be between 0.0 and 1.0"
+#endif
+                "\n"
+                "\nBenchmark-specific options:"
+                "\n    -m <M>    # of rows (default=1000)"
+                "\n    -n <N>    # of columns (default=999)"
+                "\n    -e <B>    # of extra columns to pad (default=1)"
+                "\n");
+    }
+};
+
+// Input Data -----------------------------------------------------------------
+void read_input(T *input, const Params &p) {
+
+    // Initialize the host input vectors
+    srand(123);
+    for(int i = 0; i < p.m; i++) {
+        for(int j = 0; j < p.n; j++) {
+            input[i * p.n + j] = (T)rand() / RAND_MAX;
+        }
+    }
+    for(int i = p.n * p.m; i < (p.n + p.pad) * p.m; i++) {
+        input[i] = 0.0f;
+    }
+}
+
+// Main ------------------------------------------------------------------------------------------
+int main(int argc, char **argv) {
+
+    const Params p(argc, argv);
+
+    // Allocate
+    const int in_size     = p.m * (p.n + p.pad);
+    const int n_tasks     = divceil(in_size, p.n_gpu_threads * REGS);
+    const int n_tasks_cpu = n_tasks * p.alpha;
+    const int n_tasks_gpu = n_tasks - n_tasks_cpu;
+    const int n_flags     = n_tasks + 1;
+#ifdef DYNAMIC_PARTITION
+    T * h_in_out;
+    cudaMallocManaged(&h_in_out, in_size * sizeof(T));
+    T * d_in_out = h_in_out;
+    std::atomic_int *h_flags;
+    cudaMallocManaged(&h_flags, n_flags * sizeof(std::atomic_int));
+    std::atomic_int *d_flags  = h_flags;
+    std::atomic_int * worklist;
+    cudaMallocManaged(&worklist, sizeof(std::atomic_int));
+#else
+    T *    h_in_out = (T *)malloc(in_size * sizeof(T));
+    T *    d_in_out;
+    cudaMalloc((void**)&d_in_out, n_tasks_gpu * p.n_gpu_threads * REGS * sizeof(T));
+    std::atomic_int *h_flags = (std::atomic_int *)malloc(n_flags * sizeof(std::atomic_int));
+    int* d_flags;
+    cudaMalloc((void**)&d_flags, n_flags * sizeof(int));
+    ALLOC_ERR(h_in_out, h_flags);
+#endif
+    T *h_in_backup = (T *)malloc(in_size * sizeof(T));
+    ALLOC_ERR(h_in_backup);
+
+    // Initialize
+    const int max_gpu_threads = 256; // 1024
+    read_input(h_in_out, p);
+    memset(h_flags, 0, n_flags * sizeof(std::atomic_int));
+#ifdef DYNAMIC_PARTITION
+    h_flags[0].store(1);
+#else
+    h_flags[0]           = 1;
+    h_flags[n_tasks_cpu] = 1;
+#endif
+    memcpy(h_in_backup, h_in_out, in_size * sizeof(T)); // Backup for reuse across iterations
+
+#ifndef DYNAMIC_PARTITION
+    // Copy to device
+    cudaMemcpy(d_in_out, h_in_out, n_tasks_gpu * p.n_gpu_threads * REGS * sizeof(T), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_flags, h_flags, n_flags * sizeof(int), cudaMemcpyHostToDevice);
+#endif
+
+    auto start = std::chrono::steady_clock::now();
+
+    // Loop over main kernel
+    for(int rep = 0; rep < p.n_warmup + p.n_reps; rep++) {
+
+        // Reset
+        memcpy(h_in_out, h_in_backup, in_size * sizeof(T));
+        memset(h_flags, 0, n_flags * sizeof(std::atomic_int));
+#ifdef DYNAMIC_PARTITION
+        h_flags[0].store(1);
+        if(p.alpha < 0.0 || p.alpha > 1.0) { // Dynamic partitioning
+            worklist[0].store(0);
+        }
+#else
+        h_flags[0]           = 1;
+        h_flags[n_tasks_cpu] = 1;
+        cudaMemcpy(d_in_out, h_in_out, n_tasks_gpu * p.n_gpu_threads * REGS * sizeof(T), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_flags, h_flags, n_flags * sizeof(int), cudaMemcpyHostToDevice);
+#endif
+
+        // Kernel launch
+        if(p.n_gpu_blocks > 0) {
+            assert(p.n_gpu_threads <= max_gpu_threads && 
+                "The thread block size is greater than the maximum thread block size that can be used on this device");
+            call_Padding_kernel(p.n_gpu_blocks, p.n_gpu_threads, p.n, p.m, p.pad, n_tasks, p.alpha,
+                d_in_out, d_in_out, (int*)d_flags
+#ifdef DYNAMIC_PARTITION
+                , sizeof(int), (int*)worklist
+#endif
+                );
+        }
+
+        // Launch CPU threads
+        std::thread main_thread(
+            run_cpu_threads, h_in_out, h_in_out, h_flags, p.n, p.m, p.pad, p.n_threads, p.n_gpu_threads, n_tasks, p.alpha
+#ifdef DYNAMIC_PARTITION
+            , worklist
+#endif
+            );
+
+        cudaDeviceSynchronize();
+        main_thread.join();
+    }
+
+    auto end = std::chrono::steady_clock::now();
+    auto time = std::chrono::duration_cast<std::chrono::nanoseconds>(end - start).count();
+    printf("Total padding execution time for %d iterations: %f (ms)\n", p.n_reps + p.n_warmup, time * 1e-6f);
+
+#ifndef DYNAMIC_PARTITION
+    // Copy back
+    if(p.alpha < 1.0) {
+        cudaMemcpy(h_in_out, d_in_out, (n_tasks_gpu * p.n_gpu_threads * REGS > in_size) ? 
+            in_size * sizeof(T) : n_tasks_gpu * p.n_gpu_threads * REGS * sizeof(T), cudaMemcpyDeviceToHost);
+    }
+#endif
+
+    // Verify answer
+    verify(h_in_out, h_in_backup, p.n, p.m, p.n + p.pad);
+
+    // Free memory
+#ifdef DYNAMIC_PARTITION
+    cudaFree(h_in_out);
+    cudaFree(h_flags);
+    cudaFree(worklist);
+#else
+    free(h_in_out);
+    free(h_flags);
+    cudaFree(d_in_out);
+    cudaFree(d_flags);
+#endif
+    free(h_in_backup);
+
+    return 0;
+}
+
+
+
+////////////////////////////////////////////////////////////////////////////////
+// FILE 5/8: common.h
+// RELATIVE PATH: support/common.h
+////////////////////////////////////////////////////////////////////////////////
+
+/*
+ * Copyright (c) 2016 University of Cordoba and University of Illinois
+ * All rights reserved.
+ *
+ * Developed by:    IMPACT Research Group
+ *                  University of Cordoba and University of Illinois
+ *                  http://impact.crhc.illinois.edu/
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * with the Software without restriction, including without limitation the 
+ * rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+ * sell copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ *      > Redistributions of source code must retain the above copyright notice,
+ *        this list of conditions and the following disclaimers.
+ *      > Redistributions in binary form must reproduce the above copyright
+ *        notice, this list of conditions and the following disclaimers in the
+ *        documentation and/or other materials provided with the distribution.
+ *      > Neither the names of IMPACT Research Group, University of Cordoba, 
+ *        University of Illinois nor the names of its contributors may be used 
+ *        to endorse or promote products derived from this Software without 
+ *        specific prior written permission.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE 
+ * CONTRIBUTORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS WITH
+ * THE SOFTWARE.
+ *
+ */
+
+#ifndef _COMMON_H_
+#define _COMMON_H_
+
+#ifndef DOUBLE_PRECISION
+#define DOUBLE_PRECISION 1
+#endif
+
+#if DOUBLE_PRECISION
+#define T double
+#else
+#define T float
+#endif
+
+#ifdef REGISTERS
+#define REGS REGISTERS
+#else
+#define REGS 32
+#endif
+
+#define divceil(n, m) (((n)-1) / (m) + 1)
+
+#endif
+
+
+
+////////////////////////////////////////////////////////////////////////////////
+// FILE 6/8: partitioner.h
+// RELATIVE PATH: support/partitioner.h
+////////////////////////////////////////////////////////////////////////////////
+
+/*
+ * Copyright (c) 2016 University of Cordoba and University of Illinois
+ * All rights reserved.
+ *
+ * Developed by:    IMPACT Research Group
+ *                  University of Cordoba and University of Illinois
+ *                  http://impact.crhc.illinois.edu/
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * with the Software without restriction, including without limitation the 
+ * rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+ * sell copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ *      > Redistributions of source code must retain the above copyright notice,
+ *        this list of conditions and the following disclaimers.
+ *      > Redistributions in binary form must reproduce the above copyright
+ *        notice, this list of conditions and the following disclaimers in the
+ *        documentation and/or other materials provided with the distribution.
+ *      > Neither the names of IMPACT Research Group, University of Cordoba, 
+ *        University of Illinois nor the names of its contributors may be used 
+ *        to endorse or promote products derived from this Software without 
+ *        specific prior written permission.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE 
+ * CONTRIBUTORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS WITH
+ * THE SOFTWARE.
+ *
+ */
+
+#ifndef _PARTITIONER_H_
+#define _PARTITIONER_H_
+
+#ifndef _GPU_COMPILER_
+#include <iostream>
+#endif
+
+#if !defined(_GPU_COMPILER_) && defined(DYNAMIC_PARTITION)
+#include <atomic>
+#endif
+
+// Partitioner definition -----------------------------------------------------
+
+typedef struct Partitioner {
+
+    int n_tasks;
+    int cut;
+    int current;
+#ifndef _GPU_COMPILER_
+    int thread_id;
+    int n_threads;
+#endif
+
+
+#ifdef DYNAMIC_PARTITION
+    // support dynamic partitioning
+    int strategy;
+#ifdef _GPU_COMPILER_
+    int *worklist;
+    int *tmp;
+#else
+    std::atomic_int *worklist;
+#endif
+#endif
+
+} Partitioner;
+
+// Partitioning strategies
+#define STATIC_PARTITIONING 0
+#define DYNAMIC_PARTITIONING 1
+
+// Create a partitioner -------------------------------------------------------
+
+#ifdef _GPU_COMPILER_
+__device__
+#endif
+inline Partitioner partitioner_create(int n_tasks, float alpha
+#ifndef _GPU_COMPILER_
+    , int thread_id, int n_threads
+#endif
+#ifdef DYNAMIC_PARTITION
+#ifdef _GPU_COMPILER_
+    , int *worklist
+    , int *tmp
+#else
+    , std::atomic_int *worklist
+#endif
+#endif
+    ) {
+    Partitioner p;
+    p.n_tasks = n_tasks;
+#ifndef _GPU_COMPILER_
+    p.thread_id = thread_id;
+    p.n_threads = n_threads;
+#endif
+    if(alpha >= 0.0 && alpha <= 1.0) {
+        p.cut = p.n_tasks * alpha;
+#ifdef DYNAMIC_PARTITION
+        p.strategy = STATIC_PARTITIONING;
+#endif
+    } else {
+#ifdef DYNAMIC_PARTITION
+        p.strategy = DYNAMIC_PARTITIONING;
+        p.worklist = worklist;
+#ifdef _GPU_COMPILER_
+        p.tmp = tmp;
+#endif
+#endif
+    }
+    return p;
+}
+
+// Partitioner iterators: first() ---------------------------------------------
+
+#ifndef _GPU_COMPILER_
+
+inline int cpu_first(Partitioner *p) {
+#ifdef DYNAMIC_PARTITION
+    if(p->strategy == DYNAMIC_PARTITIONING) {
+        p->current = p->worklist->fetch_add(1);
+    } else
+#endif
+    {
+        p->current = p->thread_id;
+    }
+    return p->current;
+}
+
+#else
+
+__device__ inline int gpu_first(Partitioner *p) {
+#ifdef DYNAMIC_PARTITION
+    if(p->strategy == DYNAMIC_PARTITIONING) {
+        if(threadIdx.x == 0) {
+            p->tmp[0] = atomicAdd_system(p->worklist, 1);
+        }
+        __syncthreads();
+        p->current = p->tmp[0];
+    } else
+#endif
+    {
+        p->current = p->cut + blockIdx.x;
+    }
+    return p->current;
+}
+
+#endif
+
+// Partitioner iterators: more() ----------------------------------------------
+
+#ifndef _GPU_COMPILER_
+
+inline bool cpu_more(const Partitioner *p) {
+#ifdef DYNAMIC_PARTITION
+    if(p->strategy == DYNAMIC_PARTITIONING) {
+        return (p->current < p->n_tasks);
+    } else
+#endif
+    {
+        return (p->current < p->cut);
+    }
+}
+
+#else
+
+__device__ inline bool gpu_more(const Partitioner *p) {
+    return (p->current < p->n_tasks);
+}
+
+#endif
+
+// Partitioner iterators: next() ----------------------------------------------
+
+#ifndef _GPU_COMPILER_
+
+inline int cpu_next(Partitioner *p) {
+#ifdef DYNAMIC_PARTITION
+    if(p->strategy == DYNAMIC_PARTITIONING) {
+        p->current = p->worklist->fetch_add(1);
+    } else
+#endif
+    {
+        p->current = p->current + p->n_threads;
+    }
+    return p->current;
+}
+
+#else
+
+__device__ inline int gpu_next(Partitioner *p) {
+#ifdef DYNAMIC_PARTITION
+    if(p->strategy == DYNAMIC_PARTITIONING) {
+        if(threadIdx.x == 0) {
+            p->tmp[0] = atomicAdd_system(p->worklist, 1);
+        }
+        __syncthreads();
+        p->current = p->tmp[0];
+    } else
+#endif
+    {
+        p->current = p->current + gridDim.x;
+    }
+    return p->current;
+}
+
+#endif
+
+#endif
+
+
+
+////////////////////////////////////////////////////////////////////////////////
+// FILE 7/8: setup.h
+// RELATIVE PATH: support/setup.h
+////////////////////////////////////////////////////////////////////////////////
+
+/*
+ * Copyright (c) 2016 University of Cordoba and University of Illinois
+ * All rights reserved.
+ *
+ * Developed by:    IMPACT Research Group
+ *                  University of Cordoba and University of Illinois
+ *                  http://impact.crhc.illinois.edu/
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * with the Software without restriction, including without limitation the 
+ * rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+ * sell copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ *      > Redistributions of source code must retain the above copyright notice,
+ *        this list of conditions and the following disclaimers.
+ *      > Redistributions in binary form must reproduce the above copyright
+ *        notice, this list of conditions and the following disclaimers in the
+ *        documentation and/or other materials provided with the distribution.
+ *      > Neither the names of IMPACT Research Group, University of Cordoba, 
+ *        University of Illinois nor the names of its contributors may be used 
+ *        to endorse or promote products derived from this Software without 
+ *        specific prior written permission.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE 
+ * CONTRIBUTORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS WITH
+ * THE SOFTWARE.
+ *
+ */
+
+#include <fstream>
+
+// Allocation error checking
+#define ERR_1(v1)                                                                                                      \
+    if(v1 == NULL) {                                                                                                   \
+        fprintf(stderr, "Allocation error at %s, %d\n", __FILE__, __LINE__);                                           \
+        exit(-1);                                                                                                      \
+    }
+#define ERR_2(v1,v2) ERR_1(v1) ERR_1(v2)
+#define ERR_3(v1,v2,v3) ERR_2(v1,v2) ERR_1(v3)
+#define ERR_4(v1,v2,v3,v4) ERR_3(v1,v2,v3) ERR_1(v4)
+#define ERR_5(v1,v2,v3,v4,v5) ERR_4(v1,v2,v3,v4) ERR_1(v5)
+#define ERR_6(v1,v2,v3,v4,v5,v6) ERR_5(v1,v2,v3,v4,v5) ERR_1(v6)
+#define GET_ERR_MACRO(_1,_2,_3,_4,_5,_6,NAME,...) NAME
+#define ALLOC_ERR(...) GET_ERR_MACRO(__VA_ARGS__,ERR_6,ERR_5,ERR_4,ERR_3,ERR_2,ERR_1)(__VA_ARGS__)
+
+
+
+////////////////////////////////////////////////////////////////////////////////
+// FILE 8/8: verify.h
+// RELATIVE PATH: support/verify.h
+////////////////////////////////////////////////////////////////////////////////
+
+/*
+ * Copyright (c) 2016 University of Cordoba and University of Illinois
+ * All rights reserved.
+ *
+ * Developed by:    IMPACT Research Group
+ *                  University of Cordoba and University of Illinois
+ *                  http://impact.crhc.illinois.edu/
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * with the Software without restriction, including without limitation the 
+ * rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+ * sell copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ *      > Redistributions of source code must retain the above copyright notice,
+ *        this list of conditions and the following disclaimers.
+ *      > Redistributions in binary form must reproduce the above copyright
+ *        notice, this list of conditions and the following disclaimers in the
+ *        documentation and/or other materials provided with the distribution.
+ *      > Neither the names of IMPACT Research Group, University of Cordoba, 
+ *        University of Illinois nor the names of its contributors may be used 
+ *        to endorse or promote products derived from this Software without 
+ *        specific prior written permission.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE 
+ * CONTRIBUTORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS WITH
+ * THE SOFTWARE.
+ *
+ */
+
+#include "common.h"
+#include <math.h>
+
+inline void compare_output(T *outp, T *outpCPU, int size) {
+    double sum_delta2, sum_ref2, L1norm2;
+    sum_delta2 = 0;
+    sum_ref2   = 0;
+    L1norm2    = 0;
+    for(int i = 0; i < size; i++) {
+        sum_delta2 += fabs(outp[i] - outpCPU[i]);
+        sum_ref2 += fabs(outpCPU[i]);
+    }
+    L1norm2 = (double)(sum_delta2 / sum_ref2);
+    if(L1norm2 >= 1e-6){
+        printf("Test failed\n");
+    } else {
+        printf("Test Passed\n");
+    }
+}
+
+// Sequential implementation for comparison purposes
+inline void cpu_padding(T *matrix, int x_size, int y_size, int pad_size) {
+    // start timer
+    for(int my_y = y_size - 1; my_y >= 0; --my_y) {
+        for(int my_x = pad_size - 1; my_x >= 0; --my_x) {
+            if(my_x < x_size)
+                matrix[my_y * pad_size + my_x] = matrix[my_y * x_size + my_x];
+            else
+                matrix[my_y * pad_size + my_x] = 0.0f;
+        }
+    }
+}
+
+inline void verify(T *in_out, T *in_backup, int n, int m, int n_pad) {
+    cpu_padding(in_backup, n, m, n_pad);
+    compare_output(in_out, in_backup, m * n_pad);
+}
+
+
